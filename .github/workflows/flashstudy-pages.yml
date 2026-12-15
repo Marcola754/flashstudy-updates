@@ -1,0 +1,119 @@
+name: Publicar atualizações do FlashStudy
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag da release estável, como v1.2. Vazio replica o manifesto atual.
+        required: false
+        type: string
+
+concurrency:
+  group: flashstudy-pages
+  cancel-in-progress: false
+
+jobs:
+  agendar:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Iniciar publicação a partir da branch principal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh workflow run flashstudy-pages.yml --repo "$GITHUB_REPOSITORY" --ref main -f "tag=$RELEASE_TAG"
+
+  preparar:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Preparar manifesto de atualização
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          SIGNER_SHA256: cba7b6eb6f2d6ba6ccc345f99dafeba43b23af8640c15937dc3e20c735dc8626
+          PAGES_URL: https://marcola754.github.io/flashstudy-updates/version.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p site
+          touch site/.nojekyll
+          curl --fail --show-error --silent --max-time 30 --retry 3 \
+            "${PAGES_URL}?run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --output current.json
+          jq -e '.version | type == "string"' current.json >/dev/null
+          if [[ -z "$RELEASE_TAG" ]]; then
+            cp current.json site/version.json
+            exit 0
+          fi
+
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]{1,8}(\.[0-9]{1,8}){1,2}$ ]]; then
+            echo 'A tag deve seguir o formato v1.2 ou v1.2.1.' >&2
+            exit 1
+          fi
+          version="${RELEASE_TAG#v}"
+          apk="FlashStudy_Android_${version}.apk"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease,body > release.json
+          jq -e '.isDraft == false and .isPrerelease == false' release.json >/dev/null
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$apk"
+          size=$(stat --format=%s "$apk")
+          (( size > 0 && size <= 104857600 ))
+
+          sdk_tools="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ ! -x "$sdk_tools/apksigner" || ! -x "$sdk_tools/aapt" ]]; then
+            sdkmanager 'build-tools;35.0.0'
+          fi
+          "$sdk_tools/apksigner" verify --print-certs --min-sdk-version 24 "$apk" > certs.txt
+          mapfile -t signers < <(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p' certs.txt)
+          if [[ "${#signers[@]}" != 1 || "${signers[0],,}" != "$SIGNER_SHA256" ]]; then
+            echo 'O APK precisa ser assinado com o certificado original do FlashStudy 1.1.' >&2
+            exit 1
+          fi
+          "$sdk_tools/aapt" dump badging "$apk" > badging.txt
+          package=$(sed -nE "s/^package: name='([^']+)'.*/\1/p" badging.txt)
+          code=$(sed -nE "s/^package:.* versionCode='([0-9]+)'.*/\1/p" badging.txt)
+          actual=$(sed -nE "s/^package:.* versionName='([^']+)'.*/\1/p" badging.txt)
+          [[ "$package" == com.flashstudy.app && "$actual" == "$version" && "$code" =~ ^[1-9][0-9]{0,9}$ ]]
+          (( code >= 3 && code <= 2147483647 ))
+          hash=$(sha256sum "$apk" | cut -d' ' -f1)
+          previous=$(jq -er '(.versionCode // 2) | select(type == "number" and . == floor and . >= 2)' current.json)
+          if (( code < previous )); then
+            echo 'O código da versão é menor que o da versão publicada.' >&2
+            exit 1
+          fi
+          if (( code == previous )); then
+            jq -e --arg hash "$hash" --arg version "$version" \
+              '.sha256 == $hash and .version == $version' current.json >/dev/null
+          fi
+
+          download="https://github.com/Marcola754/flashstudy-updates/releases/download/${RELEASE_TAG}/${apk}"
+          jq -n --arg version "$version" --arg url "$download" --arg sha "$hash" \
+            --argjson code "$code" --argjson size "$size" --slurpfile release release.json \
+            '{version: $version, update_available: true, versionCode: $code, apkUrl: $url,
+              sha256: $sha, sizeBytes: $size, notes: (($release[0].body // "")[:1200])}' > site/version.json
+
+      - name: Enviar artefato do Pages
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  publicar:
+    needs: preparar
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Publicar manifesto verificado
+        id: deploy
+        uses: actions/deploy-pages@v4
